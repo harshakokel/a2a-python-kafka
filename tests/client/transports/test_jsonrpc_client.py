@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+import respx
 
 from httpx_sse import EventSource, SSEError, ServerSentEvent
 
@@ -466,6 +467,63 @@ class TestJsonRpcTransport:
             == mock_stream_response_2.result.model_dump()
         )
 
+    # Repro of https://github.com/a2aproject/a2a-python/issues/540
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_send_message_streaming_comment_success(
+        self,
+        mock_agent_card: MagicMock,
+    ):
+        async with httpx.AsyncClient() as client:
+            transport = JsonRpcTransport(
+                httpx_client=client, agent_card=mock_agent_card
+            )
+            params = MessageSendParams(
+                message=create_text_message_object(content='Hello stream')
+            )
+            mock_stream_response_1 = SendMessageSuccessResponse(
+                id='stream_id_123',
+                jsonrpc='2.0',
+                result=create_text_message_object(
+                    content='First part', role=Role.agent
+                ),
+            )
+            mock_stream_response_2 = SendMessageSuccessResponse(
+                id='stream_id_123',
+                jsonrpc='2.0',
+                result=create_text_message_object(
+                    content='Second part', role=Role.agent
+                ),
+            )
+
+            sse_content = (
+                'id: stream_id_1\n'
+                f'data: {mock_stream_response_1.model_dump_json()}\n\n'
+                ': keep-alive\n\n'
+                'id: stream_id_2\n'
+                f'data: {mock_stream_response_2.model_dump_json()}\n\n'
+                ': keep-alive\n\n'
+            )
+
+            respx.post(mock_agent_card.url).mock(
+                return_value=httpx.Response(
+                    200,
+                    headers={'Content-Type': 'text/event-stream'},
+                    content=sse_content,
+                )
+            )
+
+            results = [
+                item
+                async for item in transport.send_message_streaming(
+                    request=params
+                )
+            ]
+
+            assert len(results) == 2
+            assert results[0] == mock_stream_response_1.result
+            assert results[1] == mock_stream_response_2.result
+
     @pytest.mark.asyncio
     async def test_send_request_http_status_error(
         self, mock_httpx_client: AsyncMock, mock_agent_card: MagicMock
@@ -538,6 +596,38 @@ class TestJsonRpcTransport:
 
         with pytest.raises(A2AClientTimeoutError) as exc_info:
             await client.send_message(request=params)
+
+        assert 'Client Request timed out' in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    @patch('a2a.client.transports.jsonrpc.aconnect_sse')
+    async def test_send_message_streaming_timeout(
+        self,
+        mock_aconnect_sse: AsyncMock,
+        mock_httpx_client: AsyncMock,
+        mock_agent_card: MagicMock,
+    ):
+        client = JsonRpcTransport(
+            httpx_client=mock_httpx_client, agent_card=mock_agent_card
+        )
+        params = MessageSendParams(
+            message=create_text_message_object(content='Hello stream')
+        )
+        mock_event_source = AsyncMock(spec=EventSource)
+        mock_event_source.response = MagicMock(spec=httpx.Response)
+        mock_event_source.response.raise_for_status.return_value = None
+        mock_event_source.aiter_sse.side_effect = httpx.TimeoutException(
+            'Read timed out'
+        )
+        mock_aconnect_sse.return_value.__aenter__.return_value = (
+            mock_event_source
+        )
+
+        with pytest.raises(A2AClientTimeoutError) as exc_info:
+            _ = [
+                item
+                async for item in client.send_message_streaming(request=params)
+            ]
 
         assert 'Client Request timed out' in str(exc_info.value)
 
